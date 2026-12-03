@@ -2,7 +2,7 @@
 
 ## 1. Системные требования
 
-- PHP 8.4 с расширениями `PDO` и `pdo_sqlite` (для Windows подойдёт сборка Non Thread Safe или Thread Safe с официального сайта, для Linux — пакеты `php8.4-cli` и `php8.4-sqlite3`). Если запускать через Docker, ставить PHP на компьютер не нужно
+- PHP 8.4 с расширениями `PDO` и `pdo_sqlite` (для Windows подойдёт сборка Non Thread Safe или Thread Safe с официального сайта ([Скачать PHP для Windows](https://windows.php.net/download/)), для Linux — пакеты `php8.4-cli` и `php8.4-sqlite3`). Если запускать через Docker, ставить PHP на компьютер не нужно
 - Visual Studio Code или любой другой редактор со встроенным терминалом
 - Python 3.10 или выше — нужен только для запуска автотестов `verify.py`. Сторонние библиотеки не требуются
 - Любой современный браузер (Chrome, Edge, Firefox)
