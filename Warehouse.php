@@ -9,6 +9,16 @@ final readonly class Command
     ) {}
 }
 
+final readonly class RecordedMovement
+{
+    public function __construct(public int $id, public Command $command) {}
+}
+
+final readonly class PostingResult
+{
+    public function __construct(public int $id, public bool $created) {}
+}
+
 final class Failure extends RuntimeException
 {
     public function __construct(public readonly int $status, string $message)
@@ -19,17 +29,21 @@ final class Failure extends RuntimeException
 
 interface Transaction
 {
-    public function find(string $actor, string $key): ?Command;
+    public function find(string $actor, string $key): ?RecordedMovement;
     public function validate(string $sku, array $locations): void;
     public function balance(string $sku, string $location): int;
     public function setBalance(string $sku, string $location, int $quantity): void;
-    public function record(string $actor, string $key, Command $command): void;
+    public function record(string $actor, string $key, Command $command): int;
 }
 
 interface Store
 {
-    /** Run a movement operation in one write transaction. */
-    public function transact(Closure $work): bool;
+    /**
+     * @template T
+     * @param Closure(Transaction): T $work
+     * @return T
+     */
+    public function transact(Closure $work): mixed;
 }
 
 final class Warehouse
@@ -58,16 +72,16 @@ final class Warehouse
         return $deltas;
     }
 
-    public function post(string $actor, string $key, Command $command): bool
+    public function post(string $actor, string $key, Command $command): PostingResult
     {
         $deltas = $this->changes($command);
-        return $this->store->transact(function (Transaction $tx) use ($actor, $key, $command, $deltas) {
+        return $this->store->transact(function (Transaction $tx) use ($actor, $key, $command, $deltas): PostingResult {
             $existing = $tx->find($actor, $key);
             if ($existing !== null) {
-                if (get_object_vars($existing) !== get_object_vars($command)) {
+                if (get_object_vars($existing->command) !== get_object_vars($command)) {
                     throw new Failure(409, 'Ключ операции уже использован для других данных.');
                 }
-                return false;
+                return new PostingResult($existing->id, false);
             }
             $tx->validate($command->sku, array_column($deltas, 0));
             foreach ($deltas as [$location, $delta]) {
@@ -77,8 +91,7 @@ final class Warehouse
                 }
                 $tx->setBalance($command->sku, $location, $after);
             }
-            $tx->record($actor, $key, $command);
-            return true;
+            return new PostingResult($tx->record($actor, $key, $command), true);
         });
     }
 }

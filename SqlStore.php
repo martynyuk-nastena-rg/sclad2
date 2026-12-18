@@ -5,6 +5,9 @@ require_once __DIR__ . '/Warehouse.php';
 
 final class SqlStore implements Store, Transaction
 {
+    public const BALANCES_PAGE_SIZE = 25;
+    public const HISTORY_PAGE_SIZE = 25;
+
     private readonly PDO $db;
 
     public function __construct(string $file)
@@ -28,16 +31,15 @@ final class SqlStore implements Store, Transaction
         if ($demo === false) {
             throw new RuntimeException('Не удалось прочитать учебные данные.');
         }
-        $this->transact(function (Transaction $tx) use ($schema, $demo) {
+        $this->transact(function (Transaction $tx) use ($schema, $demo): void {
             $this->db->exec($schema);
             if ($demo !== null) {
                 $this->db->exec($demo);
             }
-            return true;
         });
     }
 
-    public function transact(Closure $work): bool
+    public function transact(Closure $work): mixed
     {
         $this->db->exec('BEGIN IMMEDIATE');
         try {
@@ -84,29 +86,49 @@ final class SqlStore implements Store, Transaction
             : 'SELECT code, name FROM locations ORDER BY code LIMIT 100')->fetchAll();
     }
 
-    public function balances(string $sku): array
+    public function balances(string $sku, int $offset): array
     {
+        $limit = self::BALANCES_PAGE_SIZE + 1;
         return ($sku === ''
-            ? $this->query('SELECT * FROM balances ORDER BY sku, location LIMIT 100')
-            : $this->query('SELECT * FROM balances WHERE sku=? ORDER BY location LIMIT 100', [$sku])
+            ? $this->query('SELECT * FROM balances ORDER BY sku, location LIMIT ? OFFSET ?', [$limit, $offset])
+            : $this->query('SELECT * FROM balances WHERE sku=? ORDER BY location LIMIT ? OFFSET ?', [$sku, $limit, $offset])
         )->fetchAll();
     }
 
     public function movements(string $sku, int $after): array
     {
+        $limit = self::HISTORY_PAGE_SIZE + 1;
         return ($sku === ''
-            ? $this->query('SELECT * FROM movements WHERE id>? ORDER BY id LIMIT 26', [$after])
-            : $this->query('SELECT * FROM movements WHERE sku=? AND id>? ORDER BY id LIMIT 26', [$sku, $after])
+            ? $this->query('SELECT * FROM movements WHERE id>? ORDER BY id LIMIT ?', [$after, $limit])
+            : $this->query('SELECT * FROM movements WHERE sku=? AND id>? ORDER BY id LIMIT ?', [$sku, $after, $limit])
         )->fetchAll();
     }
 
-    public function find(string $actor, string $key): ?Command
+    public function movementPageAfter(string $sku, int $id): int
+    {
+        $before = (int) $this->query(
+            'SELECT COUNT(*) FROM movements WHERE sku=? AND id<?', [$sku, $id]
+        )->fetchColumn();
+        if ($before < self::HISTORY_PAGE_SIZE) {
+            return 0;
+        }
+
+        // Skip the earlier rows on the same page, then take the previous page's last ID.
+        $offset = $before % self::HISTORY_PAGE_SIZE;
+        return (int) $this->query(
+            'SELECT id FROM movements WHERE sku=? AND id<? ORDER BY id DESC LIMIT 1 OFFSET ?',
+            [$sku, $id, $offset]
+        )->fetchColumn();
+    }
+
+    public function find(string $actor, string $key): ?RecordedMovement
     {
         $row = $this->query(
             'SELECT * FROM movements WHERE actor=? AND request_key=?', [$actor, $key]
         )->fetch();
-        return $row === false ? null : new Command(
-            $row['sku'], $row['kind'], $row['source'], $row['target'], (int) $row['quantity']
+        return $row === false ? null : new RecordedMovement(
+            (int) $row['id'],
+            new Command($row['sku'], $row['kind'], $row['source'], $row['target'], (int) $row['quantity'])
         );
     }
 
@@ -138,12 +160,13 @@ final class SqlStore implements Store, Transaction
         );
     }
 
-    public function record(string $actor, string $key, Command $c): void
+    public function record(string $actor, string $key, Command $c): int
     {
         $this->query(
             'INSERT INTO movements(actor, request_key, sku, kind, source, target, quantity)
              VALUES (?,?,?,?,?,?,?)',
             [$actor, $key, $c->sku, $c->kind, $c->source, $c->target, $c->quantity]
         );
+        return (int) $this->db->lastInsertId();
     }
 }

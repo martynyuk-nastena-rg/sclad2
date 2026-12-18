@@ -85,7 +85,8 @@ function route(string $method, string $path, string $role, string $csrf, SqlStor
                 render(200, 'Новая операция', operation($csrf));
                 return;
             case '/balances':
-                render(200, 'Остатки', balances($store, $sku));
+                $offset = integer($args['offset'] ?? '0', 0, PHP_INT_MAX);
+                render(200, 'Остатки', balances($store, $sku, $offset));
                 return;
             case '/history':
                 $after = integer($args['after'] ?? '0', 0, PHP_INT_MAX);
@@ -127,9 +128,13 @@ function route(string $method, string $path, string $role, string $csrf, SqlStor
                 $source === '' ? null : $source, $target === '' ? null : $target,
                 integer($data['quantity'] ?? '', 1, 1_000_000_000)
             );
-            $created = (new Warehouse($store))->post($role, $key, $command);
-            $result = $created ? 'created' : 'replay';
-            header('Location: /history?sku=' . rawurlencode($command->sku) . '&result=' . $result, true, 303);
+            $posting = (new Warehouse($store))->post($role, $key, $command);
+            $query = http_build_query([
+                'sku' => $command->sku,
+                'after' => $store->movementPageAfter($command->sku, $posting->id),
+                'result' => $posting->created ? 'created' : 'replay',
+            ]);
+            header('Location: /history?' . $query . '#movement-' . $posting->id, true, 303);
             return;
         }
     } else {

@@ -1,6 +1,7 @@
 """Integration checks for the warehouse application. Run with Python 3."""
 import base64
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from html.parser import HTMLParser
 from http.client import HTTPConnection
 import os
@@ -10,14 +11,14 @@ import sqlite3
 from subprocess import DEVNULL, Popen, run
 import tempfile
 import time
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import uuid4
 
 
 class Document(HTMLParser):
     def __init__(self, content):
         super().__init__()
-        self.fields, self.rows, self.links = {}, [], []
+        self.fields, self.rows, self.links, self.ids = {}, [], [], set()
         self.cell = None
         self.feed(content)
 
@@ -29,6 +30,8 @@ class Document(HTMLParser):
             self.links.append(attrs.get("href"))
         if tag == "tr":
             self.rows.append([])
+            if "id" in attrs:
+                self.ids.add(attrs["id"])
         if tag == "td":
             self.cell = ""
 
@@ -132,10 +135,10 @@ def verify():
             assert post(receipt, "auditor")[0] == 403
             assert post({**receipt, "csrf": ""})[0] == 403
             print("T02 credentials, role, form token: OK")
-            assert post(receipt) == (303, "/history?sku=P-01&result=created")
+            assert post(receipt) == (303, "/history?sku=P-01&after=0&result=created#movement-1")
             assert balances() == {"A-01": 10}
             print("T03 receipt: OK (A=10)")
-            assert post(receipt) == (303, "/history?sku=P-01&result=replay")
+            assert post(receipt) == (303, "/history?sku=P-01&after=0&result=replay#movement-1")
             assert post({**receipt, "quantity": 11})[0] == 409
             assert len(history()) == 1 and balances() == {"A-01": 10}
             print("T04 replay and conflicting key: OK")
@@ -167,7 +170,9 @@ def verify():
             assert statuses == [303, 409] and balances()["A-01"] == 1
             print("T09 concurrent issues: OK (303/409, A=1)")
             for _ in range(22):
-                assert post(command("receipt", 1, target="A-01"))[0] == 303
+                final_receipt = command("receipt", 1, target="A-01")
+                status, final_location = post(final_receipt)
+                assert status == 303
             links = page("/history?sku=P-01", "auditor").links
             cursor = next(link for link in links if "after=" in link)
             first, second = history(), history(cursor)
@@ -181,7 +186,7 @@ def verify():
         try:
             assert balances() == {"A-01": 23, "B-01": 1_000_000_000}
             assert len(history(cursor)) == 1
-            assert post(receipt) == (303, "/history?sku=P-01&result=replay")
+            assert post(receipt) == (303, "/history?sku=P-01&after=0&result=replay#movement-1")
             print("T11 persistence after restart: OK")
         finally:
             server.terminate()
@@ -192,18 +197,68 @@ def verify():
         demo_env = {**env, "WAREHOUSE_DB": str(demo_path)}
         demo_command = [php, "init.php", "--demo"]
         run(demo_command, env=demo_env, cwd=project_dir, check=True)
-        with sqlite3.connect(demo_path) as db:
+        with closing(sqlite3.connect(demo_path)) as db, db:
             assert db.execute("SELECT sku FROM products").fetchall() == [("P-01",)]
             assert db.execute("SELECT code FROM locations ORDER BY code").fetchall() == [
                 ("A-01",), ("B-01",)
             ]
             db.execute("UPDATE products SET name = 'Custom name' WHERE sku = 'P-01'")
         run(demo_command, env=demo_env, cwd=project_dir, check=True)
-        with sqlite3.connect(demo_path) as db:
+        with closing(sqlite3.connect(demo_path)) as db, db:
             assert db.execute("SELECT name FROM products").fetchall() == [("Custom name",)]
             assert db.execute("SELECT COUNT(*) FROM locations").fetchone() == (2,)
             assert db.execute("SELECT COUNT(*) FROM movements").fetchone() == (0,)
         print("T12 repeatable demo setup: OK")
+
+        # Create 51 balances for a separate item to exercise the page boundaries.
+        with closing(sqlite3.connect(env["WAREHOUSE_DB"])) as db, db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("INSERT INTO products VALUES ('P-02', 'Test item')")
+            addresses = [f"TEST-{index:02}" for index in range(51)]
+            db.executemany("INSERT INTO locations VALUES (?, ?)", [(code, code) for code in addresses])
+            db.executemany("INSERT INTO balances VALUES ('P-02', ?, 1)", [(code,) for code in addresses])
+
+        server = launch()
+        try:
+            path = "/balances?sku=P-02"
+            visited = []
+            for expected_offset in (0, 25, 50):
+                doc = page(path, "auditor")
+                rows = [row for row in doc.rows if row]
+                assert all(row[0] == "P-02" for row in rows)
+                assert len(rows) == (1 if expected_offset == 50 else 25)
+                visited.extend(row[1] for row in rows)
+                links = [url for url in doc.links if url.startswith("/balances?")]
+                offsets = [parse_qs(urlsplit(url).query)["offset"][0] for url in links]
+                if expected_offset == 0:
+                    assert offsets == ["25"]
+                elif expected_offset == 25:
+                    assert offsets == ["0", "50"]
+                    assert [row[1] for row in page(links[0], "auditor").rows if row] == addresses[:25]
+                else:
+                    assert offsets == ["25"]
+                    break
+                path = links[-1]
+            assert visited == addresses
+            assert request("/balances?sku=P-02&offset=-1", "auditor")[0] == 422
+            print("T13 balance pagination and preserved filter: OK (25 + 25 + 1)")
+
+            destination = urlsplit(final_location)
+            assert parse_qs(destination.query) == {
+                "sku": ["P-01"], "after": ["25"], "result": ["created"]
+            }
+            assert destination.fragment == "movement-26"
+            doc = page(destination.path + "?" + destination.query, "auditor")
+            assert destination.fragment in doc.ids
+            assert [row[0] for row in doc.rows if row] == ["26"]
+            replay_status, replay_location = post(final_receipt)
+            assert replay_status == 303
+            assert replay_location == final_location.replace("result=created", "result=replay")
+            assert [row[0] for row in history(cursor)] == ["26"]
+            print("T14 redirect to saved movement and replay: OK (movement 26)")
+        finally:
+            server.terminate()
+            server.wait(8)
 
 
 if __name__ == "__main__":

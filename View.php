@@ -74,24 +74,42 @@ function filterForm(string $sku): string
         . html($sku) . '"></label><button>Найти</button></form>';
 }
 
-function cells(string|int|null ...$values): string
+function cells(string $rowId, string|int|null ...$values): string
 {
-    return '<tr><td>' . implode('</td><td>', array_map('html', $values)) . '</td></tr>';
+    return '<tr' . ($rowId === '' ? '' : ' id="' . html($rowId) . '"') . '><td>'
+        . implode('</td><td>', array_map('html', $values)) . '</td></tr>';
 }
 
-function balances(SqlStore $store, string $sku): string
+function pageLink(string $path, array $query, string $label): string
+{
+    return '<p><a href="' . html($path . '?' . http_build_query($query)) . '">'
+        . html($label) . '</a></p>';
+}
+
+function balances(SqlStore $store, string $sku, int $offset): string
 {
     $body = filterForm($sku);
-    $rows = $store->balances($sku);
+    $rows = $store->balances($sku, $offset);
+    $size = SqlStore::BALANCES_PAGE_SIZE;
     if (!$rows) {
-        return $body . '<p>Остатков по выбранному фильтру нет.</p>';
+        $body .= '<p>Остатков на этой странице нет.</p>';
+    } else {
+        $body .= '<div class="scroll"><table><thead><tr>'
+            . '<th>Товар</th><th>Ячейка</th><th>Количество</th></tr></thead><tbody>';
+        foreach (array_slice($rows, 0, $size) as $row) {
+            $body .= cells('', $row['sku'], $row['location'], $row['quantity']);
+        }
+        $body .= '</tbody></table></div>';
     }
-    $body .= '<p>Показано до 100 строк.</p><div class="scroll"><table><thead><tr>'
-        . '<th>Товар</th><th>Ячейка</th><th>Количество</th></tr></thead><tbody>';
-    foreach ($rows as $row) {
-        $body .= cells($row['sku'], $row['location'], $row['quantity']);
+    if ($offset > 0) {
+        $body .= pageLink('/balances', ['sku' => $sku, 'offset' => max(0, $offset - $size)],
+            'Предыдущая страница');
     }
-    return $body . '</tbody></table></div>';
+    if (count($rows) > $size) {
+        $body .= pageLink('/balances', ['sku' => $sku, 'offset' => $offset + $size],
+            'Следующая страница');
+    }
+    return $body;
 }
 
 function history(SqlStore $store, string $sku, int $after, string $result): string
@@ -101,6 +119,9 @@ function history(SqlStore $store, string $sku, int $after, string $result): stri
         'replay' => '<p role="status">Операция уже была проведена.</p>',
         default => '',
     };
+    if ($after > 0) {
+        $body .= pageLink('/history', ['sku' => $sku], 'Первая страница');
+    }
     $rows = $store->movements($sku, $after);
     if (!$rows) {
         return $body . '<p>Движений на этой странице нет.</p>';
@@ -108,20 +129,19 @@ function history(SqlStore $store, string $sku, int $after, string $result): stri
     $body .= '<div class="scroll"><table><thead><tr><th>№</th><th>Время UTC</th>'
         . '<th>Роль</th><th>Товар</th><th>Операция</th><th>Из</th><th>В</th>'
         . '<th>Кол-во</th></tr></thead><tbody>';
-    $page = array_slice($rows, 0, 25);
+    $page = array_slice($rows, 0, SqlStore::HISTORY_PAGE_SIZE);
     foreach ($page as $m) {
         $kind = match ($m['kind']) {
             'receipt' => 'Приход',
             'issue' => 'Расход',
             default => 'Перемещение',
         };
-        $body .= cells($m['id'], $m['created_at'], $m['actor'], $m['sku'], $kind,
+        $body .= cells('movement-' . $m['id'], $m['id'], $m['created_at'], $m['actor'], $m['sku'], $kind,
             $m['source'], $m['target'], $m['quantity']);
     }
     $body .= '</tbody></table></div>';
-    if (count($rows) > 25) {
-        $query = http_build_query(['sku' => $sku, 'after' => end($page)['id']]);
-        $body .= '<p><a href="/history?' . html($query) . '">Следующая страница</a></p>';
+    if (count($rows) > SqlStore::HISTORY_PAGE_SIZE) {
+        $body .= pageLink('/history', ['sku' => $sku, 'after' => end($page)['id']], 'Следующая страница');
     }
     return $body;
 }
